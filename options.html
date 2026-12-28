@@ -1,0 +1,71 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <title>打开耗时 · 设置</title>
+  <style>
+    body { font: 14px/1.5 -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; margin: 16px; max-width: 560px; color: #111; }
+    h1 { font-size: 18px; margin: 0 0 12px; }
+    label { display: block; margin: 12px 0 4px; font-weight: 600; }
+    input[type=text], input[type=number], input[type=password], textarea { width: 100%; box-sizing: border-box; padding: 6px 8px; }
+    textarea { min-height: 52px; font: 12px/1.4 ui-monospace, SFMono-Regular, Menlo, monospace; }
+    .hint { color: #666; font-size: 12px; margin-top: 2px; }
+    .row { display: flex; gap: 12px; align-items: center; margin-top: 12px; }
+    button { padding: 6px 12px; }
+    #status { margin-top: 12px; color: #080; font-size: 13px; white-space: pre-wrap; }
+    .box { border: 1px solid #e5e5e5; border-radius: 8px; padding: 10px 12px; margin-top: 14px; background: #fafafa; }
+    .box h2 { font-size: 14px; margin: 0 0 6px; }
+  </style>
+</head>
+<body>
+  <h1>页面打开耗时 · 设置</h1>
+  <p class="hint">默认本地记录。异常进入待回传队列。只有路由器在线时才补传摘要。不调用任何模型。</p>
+
+  <div class="box">
+    <h2>和家里路由器通信</h2>
+    <label>路由器地址（可改）</label>
+    <input id="routerBaseUrl" type="text" placeholder="http://家里路由器当前可达地址" />
+    <div class="hint">不要把网关写成以后不能改的唯一值。换网段后改这里即可。装机时会写入当前可达地址作默认。</div>
+
+    <label>备用地址（可选，逗号或换行分隔）</label>
+    <textarea id="candidateBases" placeholder="http://10.10.10.1"></textarea>
+    <div class="hint">当前地址 ping 不通时，会按顺序试这些备用地址。找到可用的会记住。</div>
+
+    <label>通信令牌</label>
+    <input id="uploadToken" type="password" autocomplete="off" />
+    <div class="hint">和路由器 /etc/c2000_ultra_page_load/page_load.token 一致。只传摘要，不含页面正文、Cookie、密码。</div>
+
+    <div class="row">
+      <input id="autoUpload" type="checkbox" />
+      <label for="autoUpload" style="margin:0;font-weight:500">启用自动回传（仅待回传队列；离线/热点时先留本地）</label>
+    </div>
+    <div class="row">
+      <button id="ping" type="button">探测路由器是否在线</button>
+      <button id="flush" type="button">立即补传一次</button>
+    </div>
+  </div>
+
+  <label>偏慢倍数（相对基线）</label>
+  <input id="slowRatio" type="number" min="1.2" step="0.1" />
+  <label>偏慢额外毫秒</label>
+  <input id="slowMarginMs" type="number" min="0" step="100" />
+  <label>敏感比较：多出的比例（相对上一次、相对本站最快）</label>
+  <input id="sensRelFrac" type="number" min="0.05" step="0.05" />
+  <label>敏感比较：多出的最少毫秒</label>
+  <input id="sensAbsMs" type="number" min="0" step="50" />
+  <div class="hint">本次比参照多出的时间，同时超过「参照 × 比例」和「最少毫秒」，就记为明显变慢。默认 0.3 和 150 毫秒是约定值。</div>
+  <label>硬上限毫秒</label>
+  <input id="hardSlowMs" type="number" min="1000" step="1000" />
+  <div class="row">
+    <input id="useHardSlow" type="checkbox" />
+    <label for="useHardSlow" style="margin:0;font-weight:500">启用硬上限判异常</label>
+  </div>
+
+  <div class="row" style="margin-top:20px">
+    <button id="save">保存</button>
+    <button id="clear" type="button">清空本地记录</button>
+  </div>
+  <div id="status"></div>
+  <script src="options.js"></script>
+</body>
+</html>

@@ -1,0 +1,9 @@
+{
+  "routerBaseUrl": "http://10.10.10.1",
+  "candidateBases": [
+    "http://10.10.10.1"
+  ],
+  "uploadToken": "",
+  "autoUpload": true,
+  "note": "这些值可在扩展设置里改；不是写死的唯一地址。"
+}

@@ -1,0 +1,39 @@
+{
+  "manifest_version": 3,
+  "name": "页面打开耗时监测（C2000 Ultra）",
+  "version": "1.6.0",
+  "description": "后台自动监测慢加载并在异常时上报 C2000 Ultra，同时支持手动一键点击「我觉得慢」触发路由器 AI 排查。",
+  "permissions": [
+    "webNavigation",
+    "scripting",
+    "storage",
+    "alarms",
+    "activeTab",
+    "tabs"
+  ],
+  "host_permissions": [
+    "http://*/*",
+    "https://*/*"
+  ],
+  "background": {
+    "service_worker": "background.js"
+  },
+  "action": {
+    "default_title": "打开耗时（C2000 Ultra）",
+    "default_popup": "popup.html",
+    "default_icon": {
+      "16": "icons/icon16.png",
+      "48": "icons/icon48.png",
+      "128": "icons/icon128.png"
+    }
+  },
+  "options_ui": {
+    "page": "options.html",
+    "open_in_tab": false
+  },
+  "icons": {
+    "16": "icons/icon16.png",
+    "48": "icons/icon48.png",
+    "128": "icons/icon128.png"
+  }
+}
