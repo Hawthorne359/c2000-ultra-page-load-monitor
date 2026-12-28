@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "页面打开耗时监测（C2000 Ultra）",
-  "version": "1.6.0",
+  "version": "1.7.0",
   "description": "后台自动监测慢加载并在异常时上报 C2000 Ultra，同时支持手动一键点击「我觉得慢」触发路由器 AI 排查。",
   "permissions": [
     "webNavigation",
@@ -9,7 +9,8 @@
     "storage",
     "alarms",
     "activeTab",
-    "tabs"
+    "tabs",
+    "webRequest"
   ],
   "host_permissions": [
     "http://*/*",

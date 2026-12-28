@@ -123,11 +123,240 @@ async function takeStart(tabId) {
   } catch { return null; }
 }
 
+/* ========== v1.7 子资源失败追踪 & 现象分类（不阻塞网络，零 PII） ========== */
+
+const SUBRES_TYPES = ["image", "script", "stylesheet", "xmlhttprequest", "media", "font", "sub_frame"];
+const CRITICAL_SUBRES_TYPES = new Set(["script", "stylesheet", "xmlhttprequest"]);
+const tabSubresFailures = new Map(); // tabId -> { ts, failed: Map<host, { reason, status_code, count, critical }> }
+const incompleteHostCooldown = new Map(); // pageHost -> lastReportedTs (5 min cooldown)
+const INCOMPLETE_COOLDOWN_MS = 5 * 60 * 1000;
+
+function recordTabSubresFailure(tabId, subUrl, reason, statusCode, reqType) {
+  if (typeof tabId !== "number" || tabId < 0) return;
+  if (!subUrl || !/^https?:\/\//i.test(subUrl)) return;
+  const subHost = hostOf(subUrl).toLowerCase();
+  if (!subHost || isIgnoredLocalHost(subHost)) return;
+  let rec = tabSubresFailures.get(tabId);
+  if (!rec) {
+    if (tabSubresFailures.size >= 100) {
+      const oldestKey = tabSubresFailures.keys().next().value;
+      if (oldestKey !== undefined) tabSubresFailures.delete(oldestKey);
+    }
+    rec = { ts: Date.now(), failed: new Map() };
+    tabSubresFailures.set(tabId, rec);
+  }
+  rec.ts = Date.now();
+  const prev = rec.failed.get(subHost) || { reason: String(reason || "error").slice(0, 48), status_code: statusCode || null, count: 0, critical: false };
+  prev.count += 1;
+  if (statusCode && !prev.status_code) prev.status_code = statusCode;
+  if (reason && (!prev.reason || prev.reason === "error")) prev.reason = String(reason).slice(0, 48);
+  if (CRITICAL_SUBRES_TYPES.has(reqType)) prev.critical = true;
+  rec.failed.set(subHost, prev);
+}
+
+if (chrome.webRequest && chrome.webRequest.onErrorOccurred) {
+  chrome.webRequest.onErrorOccurred.addListener((details) => {
+    if (!details || details.tabId < 0) return;
+    if (details.error === "net::ERR_ABORTED") return;
+    recordTabSubresFailure(details.tabId, details.url, details.error || "net_error", null, details.type);
+  }, { urls: ["http://*/*", "https://*/*"], types: SUBRES_TYPES });
+}
+
+if (chrome.webRequest && chrome.webRequest.onCompleted) {
+  chrome.webRequest.onCompleted.addListener((details) => {
+    if (!details || details.tabId < 0) return;
+    const sc = Number(details.statusCode) || 0;
+    if (sc !== 403 && sc < 500) return;
+    recordTabSubresFailure(details.tabId, details.url, "http_" + sc, sc, details.type);
+  }, { urls: ["http://*/*", "https://*/*"], types: SUBRES_TYPES });
+}
+
+if (chrome.tabs && chrome.tabs.onRemoved) {
+  chrome.tabs.onRemoved.addListener((tabId) => { tabSubresFailures.delete(tabId); });
+}
+
+function mergeFailedSubresources(tabId, mainHost, brokenImgHosts) {
+  const mh = (mainHost || "").toLowerCase();
+  const byHost = new Map();
+  const rec = (typeof tabId === "number" && tabId >= 0) ? tabSubresFailures.get(tabId) : null;
+  if (rec && rec.failed) {
+    for (const [h, info] of rec.failed.entries()) {
+      if (!h || h === mh || isIgnoredLocalHost(h)) continue;
+      byHost.set(h, { host: h, reason: info.reason, status_code: info.status_code || null, count: info.count || 1, critical: !!info.critical });
+    }
+  }
+  if (Array.isArray(brokenImgHosts)) {
+    for (const bi of brokenImgHosts) {
+      const h = (bi && bi.host ? String(bi.host) : "").toLowerCase();
+      if (!h || h === mh || isIgnoredLocalHost(h)) continue;
+      const cnt = Number(bi.count) || 1;
+      const ex = byHost.get(h);
+      if (ex) {
+        ex.count = Math.max(ex.count, cnt);
+      } else {
+        byHost.set(h, { host: h, reason: "broken_img", status_code: null, count: cnt, critical: false });
+      }
+    }
+  }
+  const all = Array.from(byHost.values()).sort((a, b) => (b.count - a.count) || (Number(b.critical) - Number(a.critical)));
+  let totalThirdPartyFails = 0;
+  let criticalFailed = 0;
+  for (const it of all) {
+    totalThirdPartyFails += it.count;
+    if (it.critical) criticalFailed += it.count;
+  }
+  const top3 = all.slice(0, 3).map((it) => ({
+    host: it.host,
+    reason: it.reason,
+    status_code: it.status_code,
+    count: it.count
+  }));
+  return { list: top3, totalThirdPartyFails, criticalFailed };
+}
+
+function classifySymptomKind(record, failedInfo) {
+  if (!record) return null;
+  if (record.ok === false || (record.ttfbMs != null && record.ttfbMs >= 3000)) {
+    return "stuck_loading";
+  }
+  const slowSubs = Array.isArray(record.slowSubresources) ? record.slowSubresources : [];
+  if (record.domInteractiveMs != null && record.domInteractiveMs < 2500 && record.loadMs != null && record.loadMs >= 5000) {
+    return "spinner_tail_drag";
+  }
+  if (record.loadMs != null && record.loadMs >= 4000 && (record.ttfbMs == null || record.ttfbMs < 1000) && slowSubs.length > 0) {
+    return "spinner_tail_drag";
+  }
+  const brokenCnt = Number(record.brokenImgCount) || 0;
+  const fails = (failedInfo && failedInfo.totalThirdPartyFails) || 0;
+  const crit = (failedInfo && failedInfo.criticalFailed) || 0;
+  if (brokenCnt >= 2 || fails >= 2 || (crit >= 1 && brokenCnt >= 1)) {
+    return "incomplete_broken_assets";
+  }
+  return null;
+}
+
+function scanPageSubresourcesOnce() {
+  try {
+    const mainHost = (location.hostname || "").toLowerCase();
+    const isLocal = (h) => !h || h === "localhost" || h === "127.0.0.1" || h === "::1" || h === "10.10.10.1" || h.startsWith("10.10.10.") || h.startsWith("192.168.");
+    const slowMap = new Map();
+    const resources = performance.getEntriesByType("resource") || [];
+    for (const r of resources) {
+      if (!r || !r.name || !/^https?:\/\//i.test(r.name)) continue;
+      const dur = Math.round(Number(r.duration) || 0);
+      if (dur < 500) continue;
+      let rh = "";
+      try { rh = new URL(r.name).hostname.toLowerCase(); } catch { continue; }
+      if (!rh || rh === mainHost || isLocal(rh)) continue;
+      const prev = slowMap.get(rh);
+      if (!prev || dur > prev.duration_ms) {
+        slowMap.set(rh, { host: rh, duration_ms: dur, initiator_type: String(r.initiatorType || "other").slice(0, 24) });
+      }
+    }
+    const slowSubresources = Array.from(slowMap.values()).sort((a, b) => b.duration_ms - a.duration_ms).slice(0, 3);
+
+    const brokenMap = new Map();
+    let brokenImgCount = 0;
+    const imgs = document.images || [];
+    for (let i = 0; i < imgs.length && i < 300; i++) {
+      const img = imgs[i];
+      if (!img || !img.complete || img.naturalWidth !== 0) continue;
+      const src = img.currentSrc || img.getAttribute("src") || "";
+      if (!src || !/^https?:\/\//i.test(src)) continue;
+      brokenImgCount += 1;
+      let ih = "";
+      try { ih = new URL(src).hostname.toLowerCase(); } catch { continue; }
+      if (!ih || isLocal(ih)) continue;
+      brokenMap.set(ih, (brokenMap.get(ih) || 0) + 1);
+    }
+    const brokenImgHosts = Array.from(brokenMap.entries()).map(([host, count]) => ({ host, count })).sort((a, b) => b.count - a.count).slice(0, 3);
+
+    const nav = performance.getEntriesByType("navigation")[0];
+    let ttfbMs = null, domInteractiveMs = null, loadMs = null;
+    if (nav) {
+      const start = typeof nav.startTime === "number" ? nav.startTime : 0;
+      if (nav.responseStart > 0) ttfbMs = Math.round(nav.responseStart - start);
+      if (nav.domInteractive > 0) domInteractiveMs = Math.round(nav.domInteractive - start);
+      if (nav.loadEventEnd > 0) loadMs = Math.round(nav.loadEventEnd - start);
+    }
+    return { ok: true, slowSubresources, brokenImgCount, brokenImgHosts, ttfbMs, domInteractiveMs, loadMs };
+  } catch (e) {
+    return { ok: false, slowSubresources: [], brokenImgCount: 0, brokenImgHosts: [] };
+  }
+}
+
+function scheduleIncompleteSettleCheck(tabId, pageUrl, baseRecord) {
+  if (typeof tabId !== "number" || tabId < 0 || !baseRecord || !baseRecord.host || isIgnoredLocalHost(baseRecord.host)) return;
+  const pageHost = baseRecord.host.toLowerCase();
+  const lastCd = incompleteHostCooldown.get(pageHost) || 0;
+  if (Date.now() - lastCd < INCOMPLETE_COOLDOWN_MS) return;
+
+  setTimeout(() => {
+    enqueue(async () => {
+      try {
+        const now = Date.now();
+        if (now - (incompleteHostCooldown.get(pageHost) || 0) < INCOMPLETE_COOLDOWN_MS) return;
+        const tab = await chrome.tabs.get(tabId).catch(() => null);
+        if (!tab || !tab.url || hostOf(tab.url).toLowerCase() !== pageHost) return;
+        let scan = null;
+        try {
+          const res = await chrome.scripting.executeScript({ target: { tabId }, func: scanPageSubresourcesOnce });
+          scan = res?.[0]?.result || null;
+        } catch { scan = null; }
+        const brokenCnt = (scan && Number(scan.brokenImgCount)) || 0;
+        const failedInfo = mergeFailedSubresources(tabId, pageHost, scan ? scan.brokenImgHosts : []);
+        const triggered = (brokenCnt >= 2) || (failedInfo.totalThirdPartyFails >= 2) || (failedInfo.criticalFailed >= 1 && brokenCnt >= 1);
+        if (!triggered) return;
+        if (!failedInfo.list.length && !(scan && scan.slowSubresources && scan.slowSubresources.length)) return;
+
+        incompleteHostCooldown.set(pageHost, now);
+        if (incompleteHostCooldown.size > 200) {
+          for (const [k, ts] of incompleteHostCooldown.entries()) {
+            if (now - ts > INCOMPLETE_COOLDOWN_MS) incompleteHostCooldown.delete(k);
+          }
+        }
+        const data = await chrome.storage.local.get(["settings", "pending"]);
+        const settings = { ...DEFAULTS, ...(data.settings || {}) };
+        const pending = Array.isArray(data.pending) ? data.pending : [];
+        pending.unshift({
+          kind: "incomplete_broken_assets",
+          symptom_kind: "incomplete_broken_assets",
+          ts: now,
+          host: baseRecord.host,
+          pageKey: baseRecord.pageKey || null,
+          url: truncateUrl(pageUrl, settings.urlMaxLen || 200),
+          ok: true,
+          loadMs: baseRecord.loadMs,
+          load_ms: baseRecord.loadMs,
+          duration_ms: baseRecord.loadMs || baseRecord.domInteractiveMs || null,
+          ttfbMs: baseRecord.ttfbMs != null ? baseRecord.ttfbMs : null,
+          ttfb_ms: baseRecord.ttfbMs != null ? baseRecord.ttfbMs : null,
+          domInteractiveMs: baseRecord.domInteractiveMs != null ? baseRecord.domInteractiveMs : null,
+          dom_interactive_ms: baseRecord.domInteractiveMs != null ? baseRecord.domInteractiveMs : null,
+          level: "anomaly",
+          reasons: ["incomplete_broken_assets"],
+          reason: "incomplete_broken_assets",
+          slow_subresources: (scan && Array.isArray(scan.slowSubresources)) ? scan.slowSubresources.slice(0, 3) : (baseRecord.slowSubresources || []).slice(0, 3),
+          failed_subresources: failedInfo.list,
+          broken_img_count: brokenCnt,
+          error: null
+        });
+        while (pending.length > settings.maxPendingUploads) pending.pop();
+        await chrome.storage.local.set({ pending });
+        if (settings.autoUpload && hasUploadTarget(settings)) {
+          scheduleFlush(0.5);
+        }
+      } catch {}
+    });
+  }, 1500);
+}
+
 const skipUrl = (u) => !u || u.startsWith("chrome") || u.startsWith("edge") || u.startsWith("about:");
 
 chrome.webNavigation.onCommitted.addListener((details) => {
   if (details.frameId !== 0 || skipUrl(details.url)) return;
   if (details.documentLifecycle && details.documentLifecycle !== "active") return;
+  tabSubresFailures.delete(details.tabId);
   markStart(details.tabId, details.url);
 });
 
@@ -145,7 +374,7 @@ chrome.webNavigation.onErrorOccurred.addListener((details) => {
       loadMs: started ? Date.now() - started.start : null,
       source: "webNavigation.error"
     };
-    await processRecord(record);
+    await processRecord(record, details.tabId);
   });
 });
 
@@ -164,7 +393,11 @@ chrome.webNavigation.onCompleted.addListener((details) => {
     } catch (e) {
       timing = { ok: false, error: String(e && e.message ? e.message : e) };
     }
-    await processRecord(buildRecord(details.url, timing));
+    const rec = buildRecord(details.url, timing);
+    const rep = await processRecord(rec, details.tabId);
+    if (!rep?.reported && rec.ok) {
+      scheduleIncompleteSettleCheck(details.tabId, details.url, rec);
+    }
   });
 });
 
@@ -194,10 +427,43 @@ function collectTimingOnce() {
     const resources = performance.getEntriesByType("resource");
     let lastResourceEnd = 0;
     let transferBytes = typeof nav.transferSize === "number" ? nav.transferSize : 0;
+    const mainHost = (location.hostname || "").toLowerCase();
+    const isLoc = (h) => !h || h === "localhost" || h === "127.0.0.1" || h === "::1" || h === "10.10.10.1" || h.startsWith("10.10.10.") || h.startsWith("192.168.");
+    const slowMap = new Map();
     for (const r of resources) {
       if (r.responseEnd > lastResourceEnd) lastResourceEnd = r.responseEnd;
       if (typeof r.transferSize === "number") transferBytes += r.transferSize;
+      if (r.name && /^https?:\/\//i.test(r.name)) {
+        const dur = Math.round(Number(r.duration) || 0);
+        if (dur >= 500) {
+          try {
+            const rh = new URL(r.name).hostname.toLowerCase();
+            if (rh && rh !== mainHost && !isLoc(rh)) {
+              const prev = slowMap.get(rh);
+              if (!prev || dur > prev.duration_ms) {
+                slowMap.set(rh, { host: rh, duration_ms: dur, initiator_type: String(r.initiatorType || "other").slice(0, 24) });
+              }
+            }
+          } catch {}
+        }
+      }
     }
+    const slowSubresources = Array.from(slowMap.values()).sort((a, b) => b.duration_ms - a.duration_ms).slice(0, 3);
+    const brokenMap = new Map();
+    let brokenImgCount = 0;
+    const imgs = document.images || [];
+    for (let i = 0; i < imgs.length && i < 300; i++) {
+      const img = imgs[i];
+      if (!img || !img.complete || img.naturalWidth !== 0) continue;
+      const src = img.currentSrc || img.getAttribute("src") || "";
+      if (!src || !/^https?:\/\//i.test(src)) continue;
+      brokenImgCount += 1;
+      try {
+        const ih = new URL(src).hostname.toLowerCase();
+        if (ih && !isLoc(ih)) brokenMap.set(ih, (brokenMap.get(ih) || 0) + 1);
+      } catch {}
+    }
+    const brokenImgHosts = Array.from(brokenMap.entries()).map(([host, count]) => ({ host, count })).sort((a, b) => b.count - a.count).slice(0, 3);
     const start = typeof nav.startTime === "number" ? nav.startTime : 0;
     const loadMs = nav.loadEventEnd > 0 ? (nav.loadEventEnd - start) : (nav.duration || null);
     return {
@@ -218,6 +484,9 @@ function collectTimingOnce() {
       deliveryType: nav.deliveryType || null,
       responseStatus: typeof nav.responseStatus === "number" ? nav.responseStatus : null,
       redirectMs: nav.redirectEnd > nav.redirectStart ? Math.round(nav.redirectEnd - nav.redirectStart) : 0,
+      slowSubresources,
+      brokenImgCount,
+      brokenImgHosts,
       api: "navigation"
     };
   } catch (e) {
@@ -244,6 +513,9 @@ function buildRecord(url, timing) {
     lastResourceEndMs: timing.lastResourceEndMs != null ? timing.lastResourceEndMs : null,
     transferBytes: timing.transferBytes != null ? timing.transferBytes : null,
     resourceCount: timing.resourceCount != null ? timing.resourceCount : null,
+    slowSubresources: Array.isArray(timing.slowSubresources) ? timing.slowSubresources.slice(0, 3) : [],
+    brokenImgCount: Number(timing.brokenImgCount) || 0,
+    brokenImgHosts: Array.isArray(timing.brokenImgHosts) ? timing.brokenImgHosts.slice(0, 3) : [],
     cache: cacheClassOf(timing),
     source: timing.api || "performance"
   };
@@ -344,7 +616,7 @@ function judge(record, ctx, settings) {
   return out;
 }
 
-async function processRecord(record) {
+async function processRecord(record, tabId) {
   const data = await chrome.storage.local.get(["settings", "records", "samples", "pending", "wikiHosts", "hostSeen", "pages", "streaks"]);
   const settings = { ...DEFAULTS, ...(data.settings || {}) };
   const records = Array.isArray(data.records) ? data.records : [];
@@ -425,9 +697,17 @@ async function processRecord(record) {
 
   const patch = { records, samples, wikiHosts, hostSeen, pages, streaks };
 
+  const failedInfo = mergeFailedSubresources(tabId, enriched.host, enriched.brokenImgHosts);
+  const symptomKind = classifySymptomKind(enriched, failedInfo);
+  let reported = false;
   if (j.anomaly && !isIgnoredLocalHost(enriched.host)) {
+    reported = true;
     pending.unshift({
       kind: enriched.ok === false ? "nav_error" : "auto_slow",
+      symptom_kind: symptomKind || (enriched.ok === false ? "stuck_loading" : "auto_slow"),
+      slow_subresources: Array.isArray(enriched.slowSubresources) ? enriched.slowSubresources.slice(0, 3) : [],
+      failed_subresources: failedInfo.list,
+      broken_img_count: Number(enriched.brokenImgCount) || 0,
       ts: enriched.ts,
       host: enriched.host,
       pageKey: enriched.pageKey || null,
@@ -459,6 +739,7 @@ async function processRecord(record) {
   if (j.anomaly && !isIgnoredLocalHost(enriched.host) && settings.autoUpload && hasUploadTarget(settings)) {
     scheduleFlush(0.5);
   }
+  return { reported };
 }
 
 /* ========== 路由器通信 / 在线探测 / 热点离线补传 ========== */
@@ -755,15 +1036,37 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
           return;
         }
         await setRouterState({ online: true, base: found.base || null, lastError: null });
+        let liveScan = null;
+        let activeTabId = null;
+        try {
+          const tabs = await chrome.tabs.query({ active: true, currentWindow: true });
+          const atab = tabs && tabs[0];
+          if (atab && typeof atab.id === "number" && atab.id >= 0) {
+            activeTabId = atab.id;
+            const res = await chrome.scripting.executeScript({ target: { tabId: atab.id }, func: scanPageSubresourcesOnce });
+            liveScan = res?.[0]?.result || null;
+          }
+        } catch {}
+        const ttfbVal = typeof msg.ttfbMs === "number" ? msg.ttfbMs : (liveScan && typeof liveScan.ttfbMs === "number" ? liveScan.ttfbMs : null);
+        const loadVal = typeof msg.loadMs === "number" ? msg.loadMs : (liveScan && typeof liveScan.loadMs === "number" ? liveScan.loadMs : null);
+        const domVal = typeof msg.domInteractiveMs === "number" ? msg.domInteractiveMs : (liveScan && typeof liveScan.domInteractiveMs === "number" ? liveScan.domInteractiveMs : null);
+        const slowSubs = (liveScan && Array.isArray(liveScan.slowSubresources)) ? liveScan.slowSubresources.slice(0, 3) : [];
+        const brokenCnt = (liveScan && Number(liveScan.brokenImgCount)) || 0;
+        const failedInfo = mergeFailedSubresources(activeTabId, host, liveScan ? liveScan.brokenImgHosts : []);
+        const inferredSym = classifySymptomKind({ ok: true, ttfbMs: ttfbVal, loadMs: loadVal, domInteractiveMs: domVal, slowSubresources: slowSubs, brokenImgCount: brokenCnt }, failedInfo);
         const item = {
           kind: "manual_slow",
+          symptom_kind: inferredSym || "manual_slow",
           ts: Date.now(),
           host,
           url: truncateUrl(url, settings.urlMaxLen || 200),
           ok: true,
-          ttfbMs: typeof msg.ttfbMs === "number" ? msg.ttfbMs : null,
-          loadMs: typeof msg.loadMs === "number" ? msg.loadMs : null,
-          domInteractiveMs: typeof msg.domInteractiveMs === "number" ? msg.domInteractiveMs : null,
+          ttfbMs: ttfbVal,
+          loadMs: loadVal,
+          domInteractiveMs: domVal,
+          slow_subresources: slowSubs,
+          failed_subresources: failedInfo.list,
+          broken_img_count: brokenCnt,
           level: "manual",
           reason: "user_manual_slow",
           note: typeof msg.note === "string" ? msg.note.slice(0, 140) : "用户手动点击「我觉得慢」"
